@@ -1,0 +1,7 @@
+drama
+isometric
+life-sim
+simulation
+browser-game
+html5-canvas
+javascript
