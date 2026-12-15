@@ -1,488 +1,291 @@
 'use strict';
-// Mill Lane Gossip — canvas renderer. Isometric storybook town with
-// season-aware palettes (spring/summer/autumn/winter), animated
-// villagers, the old mill, pond, fences and weather; notebook-styled
-// story panel with pinned choice cards.
+/* Mill Lane Gossip renderer: a small town lane that changes with the season,
+   above a notebook where each affair is written up. Reads the simulation
+   state and draws it; it never changes the rules. */
 const RENDER = (() => {
-  const VW = 960, VH = 640;
-
-  // ---------- season palettes ----------
-  const SEASONS = [
-    { name: 'Spring', sky0: '#7fb8e0', sky1: '#d8ecf5', grass0: '#79b45e', grass1: '#8cc573', tree: '#5da24a', tree2: '#7cc46a', accent: '#f0a8c0',
-      tint: 'rgba(255,200,220,0.05)', weather: 'petals', ground2: '#9ccf7d' },
-    { name: 'Summer', sky0: '#5ea0e0', sky1: '#cfe6f8', grass0: '#5f9e4a', grass1: '#74b45c', tree: '#3e7d38', tree2: '#55a047', accent: '#ffe082',
-      tint: 'rgba(255,240,180,0.06)', weather: 'pollen', ground2: '#83c467' },
-    { name: 'Autumn', sky0: '#c89878', sky1: '#ecd8b8', grass0: '#a8843f', grass1: '#c09a52', tree: '#d07030', tree2: '#e09040', accent: '#c05028',
-      tint: 'rgba(220,140,50,0.07)', weather: 'leaves', ground2: '#cfa860' },
-    { name: 'Winter', sky0: '#8aa8c8', sky1: '#dde8f2', grass0: '#dfe8ee', grass1: '#cfdce6', tree: '#6a5a50', tree2: '#8a7a68', accent: '#b0d0f0',
-      tint: 'rgba(200,225,255,0.08)', weather: 'snow', ground2: '#e8f0f5' },
+  const VW = 960, VH = 640;            // canvas size game.js starts with
+  const SW = 1280, SH = 800;           // stage size
+  const HORIZON = 360;                 // bottom of the town picture
+  const { TAU, rnd } = FX;
+  const INK = '#2b1d14';
+  const SERIF = "Georgia,'Times New Roman',serif";
+  const HAND = "'Trebuchet MS','Segoe UI',sans-serif";
+  const SEASON = [
+    { sky: ['#9fd8ff', '#d8f1ff'], hill: ['#8fd07a', '#6fb85c'], tree: ['#f8bbd0', '#ffd1e0', '#9ccc65'], ground: '#c9b59a', mote: '#ffd1e6', snow: false },
+    { sky: ['#5fb6ff', '#bfe6ff'], hill: ['#6cbf4f', '#4f9e3b'], tree: ['#43a047', '#66bb6a', '#2e7d32'], ground: '#d2bc96', mote: '#fff59d', snow: false },
+    { sky: ['#f6b26b', '#fde2c2'], hill: ['#c99a4a', '#a8772f'], tree: ['#ef6c00', '#ffb300', '#d84315'], ground: '#bfa27c', mote: '#ff8f00', snow: false },
+    { sky: ['#8aa0c4', '#dfe8f5'], hill: ['#eef3fa', '#d3deec'], tree: ['#e3ecf7', '#ffffff', '#b0bccd'], ground: '#e6ecf3', mote: '#ffffff', snow: true },
   ];
+  const look = { phase: '', season: -1, score: 0, karma: 0, task: -1, plot: -1, walkers: null };
 
-  function hash(i, j, salt) {
-    let h = (i * 374761393 + j * 668265263 + salt * 1442695041) | 0;
-    h = (h ^ (h >> 13)) * 1274126177;
-    return ((h ^ (h >> 16)) >>> 0) / 4294967296;
-  }
-
-  // ---------- town ----------
-  function drawTown(ctx, s, t) {
-    const pal = SEASONS[s.season % 4];
-    const tt = s.time || 0;
-    // sky
-    const sky = ctx.createLinearGradient(0, 0, 0, VH * 0.55);
-    sky.addColorStop(0, pal.sky0); sky.addColorStop(1, pal.sky1);
-    ctx.fillStyle = sky; ctx.fillRect(0, 0, VW, VH * 0.55);
-    // sun / moon
-    const sunX = VW - 130, sunY = 78;
-    const sg = ctx.createRadialGradient(sunX, sunY, 0, sunX, sunY, 80);
-    sg.addColorStop(0, 'rgba(255,244,180,0.7)'); sg.addColorStop(1, 'rgba(255,244,180,0)');
-    ctx.fillStyle = sg; ctx.fillRect(sunX - 80, sunY - 80, 160, 160);
-    ctx.fillStyle = s.season % 4 === 3 ? '#e8f0f8' : '#fff3b0';
-    ctx.beginPath(); ctx.arc(sunX, sunY, 30, 0, 7); ctx.fill();
-    // clouds
-    ctx.fillStyle = 'rgba(255,255,255,0.75)';
-    for (let i = 0; i < 4; i++) {
-      const cx = ((tt * (10 + i * 4) + i * 300) % (VW + 260)) - 130;
-      const cy = 36 + i * 30 + Math.sin(tt + i) * 4;
-      ctx.beginPath(); ctx.ellipse(cx, cy, 64 + i * 12, 13 + i * 3, 0, 0, 7); ctx.fill();
-      ctx.beginPath(); ctx.ellipse(cx + 46, cy + 5, 44, 10, 0, 0, 7); ctx.fill();
+  // ---------- town picture (cached per season and window size) ----------
+  function house(g, x, w, h, wall, roof, n) {
+    const y = HORIZON - 30;
+    g.fillStyle = 'rgba(0,0,0,.18)'; g.fillRect(x + 6, y - h + 8, w, h);
+    g.fillStyle = wall; g.fillRect(x, y - h, w, h);
+    g.strokeStyle = INK; g.lineWidth = 2.5; g.strokeRect(x, y - h, w, h);
+    g.fillStyle = roof; FX.poly(g, [x - 10, y - h, x + w / 2, y - h - w * 0.55, x + w + 10, y - h]); g.fill(); g.stroke();
+    g.fillStyle = '#6d4c41'; g.fillRect(x + w * 0.68, y - h - w * 0.5, 12, 26); g.strokeRect(x + w * 0.68, y - h - w * 0.5, 12, 26);
+    for (let r = 0; r < Math.floor(h / 48); r++) for (let c = 0; c < 2; c++) {
+      const wx = x + 12 + c * (w - 44), wy = y - h + 14 + r * 46;
+      g.fillStyle = rnd(n + r * 3 + c) < 0.5 ? '#ffe7a3' : '#a7c7e7'; g.fillRect(wx, wy, 20, 24); g.strokeRect(wx, wy, 20, 24);
+      g.beginPath(); g.moveTo(wx + 10, wy); g.lineTo(wx + 10, wy + 24); g.moveTo(wx, wy + 12); g.lineTo(wx + 20, wy + 12); g.stroke();
     }
-    // distant hills
-    ctx.fillStyle = pal.season % 4 === 3 ? '#c8d8e4' : '#7fae6a';
-    ctx.beginPath(); ctx.moveTo(0, VH * 0.52);
-    for (let x = 0; x <= VW; x += 40) ctx.lineTo(x, VH * 0.52 - 20 - Math.sin(x * 0.01 + 2) * 22 - hash(x | 0, 0, 5) * 14);
-    ctx.lineTo(VW, VH * 0.55); ctx.lineTo(0, VH * 0.55); ctx.fill();
-
-    // ground base
-    ctx.fillStyle = pal.ground2; ctx.fillRect(0, VH * 0.46, VW, VH * 0.54);
-    // isometric plot grid
-    const tw = 66, th = 33;
-    for (let i = -6; i < 16; i++) for (let j = 0; j < 8; j++) {
-      const cx = 80 + i * tw + j * tw * 0.5;
-      const cy = VH * 0.48 + j * th - i * th * 0.18;
-      if (cx < -90 || cx > VW + 90 || cy < VH * 0.44 || cy > VH * 0.95) continue;
-      const h1 = hash(i, j, s.plot * 7 + s.season);
-      const grass = h1 < 0.5 ? pal.grass0 : pal.grass1;
-      // tile diamond with top-face shading
-      ctx.fillStyle = 'rgba(0,0,0,0.10)';
-      ctx.beginPath(); ctx.moveTo(cx, cy - th / 2 + 3); ctx.lineTo(cx + tw / 2, cy + 3); ctx.lineTo(cx, cy + th / 2 + 3); ctx.lineTo(cx - tw / 2, cy + 3); ctx.closePath(); ctx.fill();
-      ctx.fillStyle = grass;
-      ctx.beginPath(); ctx.moveTo(cx, cy - th / 2); ctx.lineTo(cx + tw / 2, cy); ctx.lineTo(cx, cy + th / 2); ctx.lineTo(cx - tw / 2, cy); ctx.closePath(); ctx.fill();
-      // tile detail: path / flowers / tufts
-      const d = hash(i, j, 99);
-      if (d < 0.06) { // dirt path patch
-        ctx.fillStyle = 'rgba(160,130,80,0.55)';
-        ctx.beginPath(); ctx.ellipse(cx, cy, tw * 0.22, th * 0.3, 0, 0, 7); ctx.fill();
-      } else if (d < 0.12 && pal.weather !== 'snow') {
-        ctx.fillStyle = pal.accent;
-        for (let f = 0; f < 3; f++) { ctx.beginPath(); ctx.arc(cx - 10 + f * 10, cy - 4 + (f % 2) * 6, 2, 0, 7); ctx.fill(); }
-      } else if (pal.weather === 'snow' && d < 0.3) {
-        ctx.fillStyle = 'rgba(255,255,255,0.9)';
-        ctx.beginPath(); ctx.ellipse(cx, cy, tw * 0.3, th * 0.32, 0, 0, 7); ctx.fill();
-      }
-      // houses on some plots
-      if ((i * 13 + j * 7 + s.plot) % 11 === 0) drawHouse(ctx, cx, cy, i, j, s, pal);
-      // trees
-      if ((i * 5 + j * 11) % 9 === 0) drawTree(ctx, cx, cy, i, j, s, pal, tt);
-      // fences along some edges
-      if (j % 3 === 1 && (i * 3 + j) % 4 === 0) drawFence(ctx, cx, cy, tw, th);
-    }
-    // the old mill — landmark on the right
-    drawMill(ctx, s, pal, tt);
-    // pond bottom-left
-    drawPond(ctx, s, pal, tt);
-    // season weather particles
-    drawWeather(ctx, s, pal, tt);
-    // season tint
-    ctx.fillStyle = pal.tint; ctx.fillRect(0, 0, VW, VH);
+    g.fillStyle = '#7b4a2a'; g.fillRect(x + w / 2 - 11, y - 34, 22, 34); g.strokeRect(x + w / 2 - 11, y - 34, 22, 34);
   }
-
-  function drawHouse(ctx, cx, cy, i, j, s, pal) {
-    const h1 = hash(i, j, 7);
-    const wall = ['#b08a5a', '#9a7a52', '#c09a68', '#8a7a6a'][Math.floor(h1 * 4) % 4];
-    const roof = ['#8a4a3a', '#5a5a68', '#6a5a48', '#7a4a52'][Math.floor(h1 * 4) % 4];
-    const w = 44, h = 30, rh = 20;
-    // shadow
-    ctx.fillStyle = 'rgba(0,0,0,0.18)';
-    ctx.beginPath(); ctx.ellipse(cx, cy + 4, w * 0.7, 10, 0, 0, 7); ctx.fill();
-    // walls (front face)
-    ctx.fillStyle = wall;
-    ctx.fillRect(cx - w / 2, cy - h / 2 + 4, w, h);
-    // side face for pseudo-3d
-    ctx.fillStyle = 'rgba(0,0,0,0.22)';
-    ctx.beginPath(); ctx.moveTo(cx + w / 2, cy - h / 2 + 4); ctx.lineTo(cx + w / 2 + 10, cy - h / 2 - 2); ctx.lineTo(cx + w / 2 + 10, cy + h / 2 + 2); ctx.lineTo(cx + w / 2, cy + h / 2 + 4); ctx.closePath(); ctx.fill();
-    // roof
-    ctx.fillStyle = roof;
-    ctx.beginPath(); ctx.moveTo(cx - w / 2 - 4, cy - h / 2 + 6); ctx.lineTo(cx, cy - h / 2 - rh); ctx.lineTo(cx + w / 2 + 14, cy - h / 2 - 2); ctx.lineTo(cx + w / 2 + 4, cy - h / 2 + 6); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = 'rgba(255,255,255,0.12)';
-    ctx.beginPath(); ctx.moveTo(cx - w / 2 - 4, cy - h / 2 + 6); ctx.lineTo(cx, cy - h / 2 - rh); ctx.lineTo(cx + 8, cy - h / 2 - rh + 6); ctx.closePath(); ctx.fill();
-    // window (lit at dusk-ish)
-    const lit = hash(i, j, 21) < 0.4;
-    ctx.fillStyle = lit ? '#ffd98a' : '#3a4a5a';
-    ctx.fillRect(cx - 8, cy - h / 2 + 12, 10, 10);
-    ctx.strokeStyle = 'rgba(0,0,0,0.4)'; ctx.lineWidth = 1;
-    ctx.strokeRect(cx - 8, cy - h / 2 + 12, 10, 10);
-    ctx.beginPath(); ctx.moveTo(cx - 3, cy - h / 2 + 12); ctx.lineTo(cx - 3, cy - h / 2 + 22); ctx.stroke();
-    // door
-    ctx.fillStyle = '#4a3020'; ctx.fillRect(cx + 8, cy - 2, 9, 16);
-    // chimney + smoke
-    ctx.fillStyle = '#6a5a50'; ctx.fillRect(cx + 12, cy - h / 2 - rh + 8, 7, 12);
-    const puff = (s.time * 0.7 + i + j) % 3;
-    ctx.fillStyle = 'rgba(200,200,200,0.35)';
-    ctx.beginPath(); ctx.arc(cx + 15 + puff * 4, cy - h / 2 - rh - puff * 10, 3 + puff * 2, 0, 7); ctx.fill();
-  }
-
-  function drawTree(ctx, cx, cy, i, j, s, pal, tt) {
-    const h1 = hash(i, j, 31);
-    const sway = Math.sin(tt * 1.2 + i * 0.8 + j) * 2;
-    const winter = pal.weather === 'snow';
-    // shadow
-    ctx.fillStyle = 'rgba(0,0,0,0.15)';
-    ctx.beginPath(); ctx.ellipse(cx, cy + 6, 16, 6, 0, 0, 7); ctx.fill();
-    // trunk
-    ctx.fillStyle = '#5a4028';
-    ctx.fillRect(cx - 3, cy - 16, 6, 18);
-    if (winter) {
-      // bare branches
-      ctx.strokeStyle = '#4a3a2c'; ctx.lineWidth = 2;
-      for (let b = -2; b <= 2; b++) {
-        ctx.beginPath(); ctx.moveTo(cx, cy - 14);
-        ctx.lineTo(cx + b * 7 + sway, cy - 26 - Math.abs(b) * -2);
-        ctx.stroke();
-      }
-    } else {
-      // canopy blobs
-      const cols = [pal.tree, pal.tree2, shade(pal.tree, -30)];
-      for (let b = 0; b < 3; b++) {
-        ctx.fillStyle = cols[b];
-        ctx.beginPath();
-        ctx.arc(cx + (b - 1) * 9 + sway * (b === 1 ? 1 : 0.4), cy - 20 - b * 7 + h1 * 4, 10 - b * 1.5, 0, 7);
-        ctx.fill();
-      }
-      ctx.fillStyle = 'rgba(255,255,255,0.14)';
-      ctx.beginPath(); ctx.arc(cx - 4 + sway, cy - 28, 5, 0, 7); ctx.fill();
-    }
-    // snow cap
-    if (winter) {
-      ctx.fillStyle = 'rgba(255,255,255,0.85)';
-      ctx.beginPath(); ctx.ellipse(cx + sway * 0.5, cy - 26, 8, 4, 0, 0, 7); ctx.fill();
+  function tree(g, x, y, s, col) {
+    g.fillStyle = '#6d4c41'; g.fillRect(x - 5 * s, y - 40 * s, 10 * s, 40 * s);
+    for (let i = 0; i < 5; i++) {
+      const bx = x + (rnd(x + i) - 0.5) * 50 * s, by = y - 60 * s - rnd(x + i + 9) * 40 * s, r = (20 + rnd(x + i + 4) * 12) * s;
+      g.fillStyle = col[i % 3]; FX.disc(g, bx, by, r); g.fill();
     }
   }
-
-  function drawFence(ctx, cx, cy, tw, th) {
-    ctx.strokeStyle = '#8a6a42'; ctx.lineWidth = 2;
-    for (let k = -1; k <= 1; k++) {
-      const fx = cx + k * tw * 0.25, fy = cy + k * th * 0.12;
-      ctx.beginPath(); ctx.moveTo(fx, fy - 8); ctx.lineTo(fx, fy + 8); ctx.stroke();
+  function paintTown(g, z, v) {
+    const se = SEASON[z];
+    g.fillStyle = FX.fade(g, 0, v.y, 0, HORIZON, se.sky); g.fillRect(v.x, v.y, v.w, HORIZON - v.y + 2);
+    g.fillStyle = 'rgba(255,255,255,.75)';
+    for (let i = 0; i < 6; i++) { const cx = v.x + rnd(i + 11) * v.w, cy = 60 + rnd(i + 21) * 90; for (let k = 0; k < 4; k++) { FX.disc(g, cx + k * 26, cy - (k % 2) * 10, 22); g.fill(); } }
+    for (let row = 0; row < 2; row++) {
+      g.fillStyle = se.hill[row];
+      g.beginPath(); g.moveTo(v.x, HORIZON);
+      for (let x = v.x; x <= v.x + v.w + 40; x += 40) g.lineTo(x, 210 + row * 50 + Math.sin(x * 0.005 + row * 3) * 30);
+      g.lineTo(v.x + v.w, HORIZON); g.fill();
     }
-    ctx.beginPath(); ctx.moveTo(cx - tw * 0.3, cy - 4); ctx.lineTo(cx + tw * 0.3, cy - 4); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(cx - tw * 0.3, cy + 2); ctx.lineTo(cx + tw * 0.3, cy + 2); ctx.stroke();
+    const walls = ['#f2d7b6', '#e8c4c4', '#c9dbe8', '#efe3b0', '#d6e6c3'], roofs = ['#b5523b', '#6d4c8a', '#3d6a8a', '#8a5a2b', '#a33d5a'];
+    let x = 40, i = 0;
+    while (x < 900) {
+      const w = 90 + rnd(i + 70) * 50, h = 110 + rnd(i + 80) * 70;
+      tree(g, x - 12, HORIZON - 28, 0.7, se.tree);
+      house(g, x, w, h, walls[i % 5], roofs[(i + 2) % 5], i * 7);
+      if (se.snow) { g.fillStyle = '#ffffff'; FX.poly(g, [x - 10, HORIZON - 30 - h, x + w / 2, HORIZON - 30 - h - w * 0.55, x + w + 10, HORIZON - 30 - h, x + w / 2, HORIZON - 30 - h - w * 0.4]); g.fill(); }
+      x += w + 34; i++;
+    }
+    // the mill
+    const mx = 1010, my = HORIZON - 30;
+    g.fillStyle = '#9e8d7a'; g.fillRect(mx, my - 190, 150, 190); g.strokeStyle = INK; g.lineWidth = 2.5; g.strokeRect(mx, my - 190, 150, 190);
+    for (let r = 0; r < 8; r++) for (let c = 0; c < 5; c++) { g.strokeStyle = 'rgba(0,0,0,.15)'; g.lineWidth = 1; g.strokeRect(mx + c * 30 + (r % 2) * 15, my - 190 + r * 24, 30, 24); }
+    g.fillStyle = '#5d4037'; g.strokeStyle = INK; g.lineWidth = 2.5; FX.poly(g, [mx - 14, my - 190, mx + 75, my - 260, mx + 164, my - 190]); g.fill(); g.stroke();
+    if (se.snow) { g.fillStyle = '#fff'; FX.poly(g, [mx - 14, my - 190, mx + 75, my - 260, mx + 164, my - 190, mx + 75, my - 236]); g.fill(); }
+    g.fillStyle = '#ffe7a3'; g.fillRect(mx + 30, my - 150, 24, 30); g.strokeRect(mx + 30, my - 150, 24, 30);
+    g.fillStyle = '#2b3a4f'; g.fillRect(mx + 160, my - 20, v.x + v.w - mx - 160, 30);
+    g.font = `700 17px ${SERIF}`; g.textAlign = 'center'; g.textBaseline = 'middle';
+    FX.box(g, mx + 8, my - 92, 100, 28, 4); g.fillStyle = '#4e342e'; g.fill(); g.fillStyle = '#fff8e1'; g.fillText('THE MILL', mx + 58, my - 77);
+    // cobbled lane
+    g.fillStyle = se.ground; g.fillRect(v.x, HORIZON - 34, v.w, 40);
+    for (let k = 0; k < 220; k++) { g.fillStyle = 'rgba(0,0,0,.12)'; FX.disc(g, v.x + rnd(k + 900) * v.w, HORIZON - 30 + rnd(k + 950) * 32, 6, 3); g.fill(); }
+    g.fillStyle = 'rgba(0,0,0,.25)'; g.fillRect(v.x, HORIZON + 4, v.w, 3);
   }
-
-  function drawMill(ctx, s, pal, tt) {
-    const mx = VW - 150, my = VH * 0.62;
-    // mill body
-    ctx.fillStyle = 'rgba(0,0,0,0.2)';
-    ctx.beginPath(); ctx.ellipse(mx, my + 26, 60, 14, 0, 0, 7); ctx.fill();
-    const mg = ctx.createLinearGradient(mx - 40, 0, mx + 40, 0);
-    mg.addColorStop(0, '#7a5a40'); mg.addColorStop(0.5, '#9a7a55'); mg.addColorStop(1, '#6a4a32');
-    ctx.fillStyle = mg;
-    ctx.beginPath();
-    ctx.moveTo(mx - 42, my + 24); ctx.lineTo(mx - 34, my - 40); ctx.lineTo(mx + 34, my - 40); ctx.lineTo(mx + 42, my + 24); ctx.closePath(); ctx.fill();
-    // roof
-    ctx.fillStyle = '#4a3a30';
-    ctx.beginPath(); ctx.moveTo(mx - 44, my - 40); ctx.lineTo(mx, my - 78); ctx.lineTo(mx + 44, my - 40); ctx.closePath(); ctx.fill();
-    // water wheel (left side) rotating
-    ctx.save(); ctx.translate(mx - 48, my + 6); ctx.rotate(tt * 0.8);
-    ctx.strokeStyle = '#5a4028'; ctx.lineWidth = 4;
-    ctx.beginPath(); ctx.arc(0, 0, 22, 0, 7); ctx.stroke();
-    for (let i = 0; i < 6; i++) {
-      ctx.rotate(Math.PI / 3);
-      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -24); ctx.stroke();
-      ctx.fillStyle = '#6a4a30'; ctx.fillRect(-5, -26, 10, 6);
-    }
+  function wheel(ctx, t) {
+    const x = 1190, y = HORIZON - 70;
+    ctx.save(); ctx.translate(x, y); ctx.rotate(FX.view.calm ? 0 : t * 0.6);
+    ctx.strokeStyle = INK; ctx.lineWidth = 3; ctx.fillStyle = '#795548';
+    FX.disc(ctx, 0, 0, 62); ctx.stroke();
+    for (let i = 0; i < 10; i++) { const a = i * TAU / 10; ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(Math.cos(a) * 62, Math.sin(a) * 62); ctx.stroke(); ctx.save(); ctx.rotate(a); ctx.fillRect(56, -6, 16, 12); ctx.strokeRect(56, -6, 16, 12); ctx.restore(); }
+    FX.disc(ctx, 0, 0, 9); FX.ink(ctx, '#5d4037', 2.5, INK);
     ctx.restore();
-    // door + window
-    ctx.fillStyle = '#3a2a1c'; ctx.fillRect(mx - 10, my + 2, 20, 24);
-    ctx.fillStyle = pal.weather === 'snow' ? '#ffe9a8' : '#ffd98a';
-    ctx.beginPath(); ctx.arc(mx + 22, my - 16, 6, 0, 7); ctx.fill();
-    ctx.strokeStyle = '#4a3420'; ctx.lineWidth = 1.5; ctx.stroke();
-    // ghost light at dusk — flicker when plot 3
-    if (s.plot === 2) {
-      const fl = 0.5 + Math.sin(tt * 9) * 0.3 + Math.sin(tt * 23) * 0.15;
-      const lg = ctx.createRadialGradient(mx + 22, my - 16, 0, mx + 22, my - 16, 40);
-      lg.addColorStop(0, `rgba(255,200,90,${0.5 * fl})`); lg.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = lg; ctx.fillRect(mx - 20, my - 60, 90, 80);
-    }
-    // mill sign
-    ctx.fillStyle = 'rgba(0,0,0,0.4)'; ctx.fillRect(mx - 30, my - 92, 60, 16);
-    ctx.fillStyle = '#e8d8a0'; ctx.font = 'bold 10px monospace'; ctx.textAlign = 'center';
-    ctx.fillText('OLD MILL', mx, my - 81);
   }
-
-  function drawPond(ctx, s, pal, tt) {
-    const px = 90, py = VH * 0.82;
-    ctx.fillStyle = 'rgba(0,0,0,0.15)';
-    ctx.beginPath(); ctx.ellipse(px, py + 4, 90, 26, 0, 0, 7); ctx.fill();
-    const pg = ctx.createLinearGradient(px - 90, py - 26, px + 90, py + 26);
-    pg.addColorStop(0, pal.weather === 'snow' ? '#b8d4e8' : '#5a9ac8');
-    pg.addColorStop(1, pal.weather === 'snow' ? '#dcecf5' : '#3a6a9a');
-    ctx.fillStyle = pg;
-    ctx.beginPath(); ctx.ellipse(px, py, 86, 24, 0, 0, 7); ctx.fill();
-    // shimmer
-    ctx.strokeStyle = 'rgba(255,255,255,0.3)'; ctx.lineWidth = 1;
-    for (let i = 0; i < 4; i++) {
-      const yy = py - 14 + i * 8 + Math.sin(tt * 1.5 + i) * 1.5;
-      ctx.beginPath(); ctx.moveTo(px - 50 + i * 8, yy); ctx.quadraticCurveTo(px, yy - 3, px + 50 - i * 8, yy); ctx.stroke();
+  function walkers(ctx, t, season) {
+    if (!look.walkers) look.walkers = [0, 1, 2, 3, 4].map(i => ({ x: rnd(i + 5) * SW, sp: (rnd(i + 7) - 0.5) * 70 || 30, c: ['#c0392b', '#2e86c1', '#8e44ad', '#27ae60', '#d35400'][i] }));
+    for (const w of look.walkers) {
+      if (!FX.view.calm) w.x += w.sp * FX.view.dt;
+      if (w.x < -40) w.x = SW + 40; if (w.x > SW + 40) w.x = -40;
+      const y = HORIZON - 16, step = Math.sin(t * 8 + w.x * 0.05) * 3, dir = w.sp < 0 ? -1 : 1;
+      ctx.save(); ctx.translate(w.x, y); ctx.scale(dir, 1);
+      ctx.strokeStyle = INK; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(-3, 0); ctx.lineTo(-4 - step, 14); ctx.moveTo(3, 0); ctx.lineTo(4 + step, 14); ctx.stroke();
+      FX.box(ctx, -8, -24, 16, 26, 6); FX.ink(ctx, w.c, 2, INK);
+      FX.disc(ctx, 0, -32, 8); FX.ink(ctx, '#f1c27d', 2, INK);
+      if (season === 3) { ctx.fillStyle = '#e53935'; ctx.fillRect(-8, -26, 16, 5); }
+      ctx.restore();
     }
-    // lily pads in summer
-    if (s.season === 1) {
-      ctx.fillStyle = '#4a8a3a';
-      for (let i = 0; i < 4; i++) {
-        ctx.beginPath(); ctx.ellipse(px - 40 + i * 26, py - 8 + (i % 2) * 10, 7, 4, i, 0, 7); ctx.fill();
-      }
-    }
-    // ducks
-    const dx = px + Math.sin(tt * 0.4) * 30, dy = py + Math.cos(tt * 0.7) * 8;
-    ctx.fillStyle = '#f0e8d8'; ctx.beginPath(); ctx.ellipse(dx, dy, 6, 4, 0, 0, 7); ctx.fill();
-    ctx.fillStyle = '#e8a030'; ctx.beginPath(); ctx.arc(dx + 6, dy - 3, 2.5, 0, 7); ctx.fill();
   }
-
-  function drawWeather(ctx, s, pal, tt) {
-    ctx.save();
-    if (pal.weather === 'snow') {
-      ctx.fillStyle = 'rgba(255,255,255,0.8)';
-      for (let i = 0; i < 70; i++) {
-        const fx = (hash(i, 0, 1) * VW + tt * (12 + hash(i, 1, 1) * 20)) % VW;
-        const fy = (hash(i, 2, 1) * VH + tt * (18 + hash(i, 3, 1) * 22)) % VH;
-        ctx.globalAlpha = 0.4 + hash(i, 4, 1) * 0.5;
-        ctx.beginPath(); ctx.arc(fx, fy, 1 + hash(i, 5, 1) * 2, 0, 7); ctx.fill();
-      }
-    } else if (pal.weather === 'leaves' || pal.weather === 'petals' || pal.weather === 'pollen') {
-      const col = pal.weather === 'leaves' ? 'rgba(210,110,40,0.7)' : pal.weather === 'petals' ? 'rgba(240,170,200,0.8)' : 'rgba(255,240,150,0.6)';
-      ctx.fillStyle = col;
-      const n = pal.weather === 'pollen' ? 40 : 55;
-      for (let i = 0; i < n; i++) {
-        const fx = (hash(i, 10, 2) * VW - tt * (15 + hash(i, 11, 2) * 25) + VH * 3) % VW;
-        const fy = (hash(i, 12, 2) * VH + Math.sin(tt * 2 + i) * 30 + tt * 12) % VH;
-        ctx.globalAlpha = 0.5 + hash(i, 13, 2) * 0.4;
-        ctx.save(); ctx.translate(fx, fy); ctx.rotate(tt * 2 + i);
-        ctx.fillRect(-2, -1, 4, 2);
-        ctx.restore();
-      }
-    }
-    ctx.restore(); ctx.globalAlpha = 1;
-  }
-
-  // wandering villagers
-  function drawVillagers(ctx, s, tt) {
-    for (let i = 0; i < 6; i++) {
-      const vx = (hash(i, 0, 42) * VW + Math.sin(tt * 0.3 + i * 2) * 60 + tt * (4 + i)) % VW;
-      const vy = VH * 0.6 + hash(i, 1, 42) * VH * 0.25 + Math.cos(tt * 0.5 + i) * 12;
-      const bob = Math.abs(Math.sin(tt * 6 + i)) * 2;
-      ctx.fillStyle = 'rgba(0,0,0,0.2)';
-      ctx.beginPath(); ctx.ellipse(vx, vy + 6, 6, 2.5, 0, 0, 7); ctx.fill();
-      ctx.fillStyle = ['#7a5a8a', '#4a7a9a', '#9a7a4a', '#6a8a5a', '#8a5a5a', '#5a6a8a'][i];
-      ctx.beginPath(); ctx.arc(vx, vy - 8 - bob, 5, 0, 7); ctx.fill();
-      ctx.fillStyle = '#e8c49a'; ctx.beginPath(); ctx.arc(vx, vy - 14 - bob, 3.5, 0, 7); ctx.fill();
-      // tiny legs
-      ctx.strokeStyle = '#3a3230'; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.moveTo(vx - 2, vy - 4); ctx.lineTo(vx - 2 + Math.sin(tt * 6 + i) * 3, vy + 4); ctx.stroke();
-      ctx.beginPath(); ctx.moveTo(vx + 2, vy - 4); ctx.lineTo(vx + 2 - Math.sin(tt * 6 + i) * 3, vy + 4); ctx.stroke();
+  function town(ctx, z, v, t) {
+    const c = FX.layer('town' + z, v.w, v.h, g => { g.translate(-v.x, -v.y); paintTown(g, z, v); });
+    ctx.drawImage(c, v.x, v.y, v.w, v.h);
+    wheel(ctx, t);
+    // chimney smoke
+    if (!v.calm && Math.random() < 0.25) FX.emit({ x: 120 + Math.floor(Math.random() * 6) * 150, y: HORIZON - 230, vx: 10, vy: -20, life: 3, size: 8, grow: 10, color: '#ffffff', kind: 'smoke', alpha: 0.25 });
+    walkers(ctx, t, z);
+    const se = SEASON[z];
+    if (!v.calm && Math.random() < (se.snow ? 0.9 : 0.35)) {
+      FX.emit({ x: v.x + Math.random() * v.w, y: v.y - 10, vx: se.snow ? (Math.random() - 0.5) * 20 : 30 + Math.random() * 30, vy: 30 + Math.random() * 40, life: 9, size: se.snow ? 2.5 : 4, color: se.mote, kind: se.snow ? 'dot' : 'chunk', spin: 3 });
     }
   }
 
-  function shade(hex, amt) {
-    const n = parseInt(hex.slice(1), 16);
-    const r = Math.min(255, Math.max(0, (n >> 16) + amt)), g = Math.min(255, Math.max(0, ((n >> 8) & 255) + amt)), b = Math.min(255, Math.max(0, (n & 255) + amt));
-    return `rgb(${r},${g},${b})`;
+  // ---------- notebook ----------
+  function lines(ctx, str, maxW, size, font) {
+    ctx.font = `${font && font.w || 400} ${size}px ${font && font.f || SERIF}`;
+    const out = []; let line = '';
+    for (const w of str.split(' ')) { const test = line ? line + ' ' + w : w; if (ctx.measureText(test).width > maxW && line) { out.push(line); line = w; } else line = test; }
+    if (line) out.push(line);
+    return out;
+  }
+  function para(ctx, str, x, y, maxW, size, color, align, lh) {
+    const ls = lines(ctx, str, maxW, size);
+    ls.forEach((l, i) => FX.text(ctx, l, x, y + i * (lh || size * 1.45), { size, color, align: align || 'left', font: SERIF, weight: 400 }));
+    return ls.length * (lh || size * 1.45);
+  }
+  function notebook(ctx, y, h) {
+    const x = 60, w = SW - 120;
+    ctx.fillStyle = 'rgba(0,0,0,.3)'; FX.box(ctx, x + 10, y + 14, w, h, 14); ctx.fill();
+    FX.box(ctx, x, y, w, h, 14); FX.ink(ctx, FX.fade(ctx, 0, y, 0, y + h, ['#fffaf0', '#f6ecd6']), 3, '#7a5a3a');
+    ctx.save(); FX.box(ctx, x, y, w, h, 14); ctx.clip();
+    ctx.strokeStyle = 'rgba(80,120,190,.18)'; ctx.lineWidth = 1.5;
+    for (let ly = y + 56; ly < y + h; ly += 30) { ctx.beginPath(); ctx.moveTo(x, ly); ctx.lineTo(x + w, ly); ctx.stroke(); }
+    ctx.strokeStyle = 'rgba(210,60,60,.4)'; ctx.beginPath(); ctx.moveTo(x + 70, y); ctx.lineTo(x + 70, y + h); ctx.stroke();
+    ctx.restore();
+    for (let i = 0; i < 22; i++) { const rx = x + 40 + i * (w - 80) / 21; ctx.strokeStyle = '#8d8d8d'; ctx.lineWidth = 3; ctx.beginPath(); ctx.ellipse(rx, y, 6, 12, 0, 0, TAU); ctx.stroke(); }
+  }
+  function card(ctx, x, y, w, h, n, label, hot) {
+    ctx.save(); ctx.translate(x + w / 2, y + h / 2); ctx.rotate(((n % 2) ? 1 : -1) * 0.012);
+    ctx.fillStyle = 'rgba(0,0,0,.18)'; FX.box(ctx, -w / 2 + 5, -h / 2 + 7, w, h, 10); ctx.fill();
+    FX.box(ctx, -w / 2, -h / 2, w, h, 10); FX.ink(ctx, hot ? '#fff3c4' : '#ffffff', 2, '#8a6a4a');
+    FX.disc(ctx, -w / 2 + 30, -h / 2 + 30, 19); FX.ink(ctx, '#b5523b', 2, INK);
+    FX.text(ctx, `${n + 1}`, -w / 2 + 30, -h / 2 + 31, { size: 22, weight: 900, color: '#fff' });
+    const ls = lines(ctx, label, w - 80, 21);
+    ls.slice(0, 3).forEach((l, i) => FX.text(ctx, l, -w / 2 + 62, -h / 2 + 30 + i * 28, { size: 21, align: 'left', color: INK, font: SERIF, weight: 400 }));
+    ctx.restore();
+  }
+  function watchFace(ctx, x, y, frac, secs, t) {
+    const low = frac < 0.3;
+    FX.disc(ctx, x, y, 44); FX.ink(ctx, '#c9a23a', 4, INK);
+    FX.disc(ctx, x, y, 36); FX.ink(ctx, '#fffaf0', 2, INK);
+    ctx.fillStyle = low ? 'rgba(229,57,53,.35)' : 'rgba(102,187,106,.35)';
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.arc(x, y, 34, -Math.PI / 2, -Math.PI / 2 + TAU * frac); ctx.closePath(); ctx.fill();
+    for (let i = 0; i < 12; i++) { const a = i * TAU / 12; ctx.strokeStyle = INK; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x + Math.cos(a) * 30, y + Math.sin(a) * 30); ctx.lineTo(x + Math.cos(a) * 35, y + Math.sin(a) * 35); ctx.stroke(); }
+    const a = -Math.PI / 2 + TAU * frac;
+    ctx.strokeStyle = low ? '#c62828' : INK; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + Math.cos(a) * 28, y + Math.sin(a) * 28); ctx.stroke();
+    FX.disc(ctx, x, y - 48, 7); FX.ink(ctx, '#c9a23a', 2, INK);
+    const shake = low && !FX.view.calm ? Math.sin(t * 40) * 1.5 : 0;
+    FX.text(ctx, `${Math.ceil(secs)}s`, x + shake, y + 62, { size: 22, weight: 900, color: low ? '#c62828' : INK });
   }
 
-  // ---------- HUD / panels ----------
-  function panel(ctx, x, y, w, h, color, fill) {
-    ctx.fillStyle = fill || 'rgba(14,18,28,0.94)';
-    ctx.fillRect(x, y, w, h);
-    ctx.strokeStyle = color || '#ffd54f'; ctx.lineWidth = 2;
-    ctx.strokeRect(x + 1, y + 1, w - 2, h - 2);
-    // corner rivets
-    ctx.fillStyle = color || '#ffd54f';
-    for (const [cx, cy] of [[x + 6, y + 6], [x + w - 6, y + 6], [x + 6, y + h - 6], [x + w - 6, y + h - 6]]) {
-      ctx.beginPath(); ctx.arc(cx, cy, 2, 0, 7); ctx.fill();
+  // ---------- HUD ----------
+  function hud(ctx, s) {
+    const v = FX.view, top = Math.max(v.y + 14, 10);
+    FX.box(ctx, 24, top, 290, 70, 14); FX.ink(ctx, 'rgba(43,29,20,.82)', 2, 'rgba(255,240,200,.4)');
+    FX.text(ctx, DATA.seasons[s.season], 44, top + 26, { size: 26, align: 'left', font: SERIF, weight: 700, color: '#fff8e1' });
+    FX.text(ctx, `Affair ${s.plot + 1} of ${DATA.plots.length}`, 44, top + 54, { size: 17, align: 'left', color: '#e6d2b0' });
+    const bx = SW - 444;
+    FX.box(ctx, bx, top, 420, 86, 14); FX.ink(ctx, 'rgba(43,29,20,.82)', 2, 'rgba(255,240,200,.4)');
+    FX.text(ctx, SIM.statusName(s.karma), bx + 20, top + 26, { size: 24, align: 'left', font: SERIF, weight: 700, color: '#ffe082' });
+    FX.text(ctx, `${s.score}`, bx + 400, top + 26, { size: 28, align: 'right', weight: 900, color: '#fff8e1' });
+    // karma scale from -20 to +20
+    const kx = bx + 20, kw = 380, ky = top + 58;
+    ctx.fillStyle = FX.fade(ctx, kx, 0, kx + kw, 0, ['#c62828', '#9e9e9e', '#2e7d32']); FX.box(ctx, kx, ky - 6, kw, 12, 6); ctx.fill();
+    look.karma += (s.karma - look.karma) * FX.ease(6);
+    const mx = kx + (look.karma + 20) / 40 * kw;
+    FX.disc(ctx, mx, ky, 10); FX.ink(ctx, '#fff8e1', 2.5, INK);
+    FX.text(ctx, `${s.karma >= 0 ? '+' : ''}${s.karma}`, mx, ky + 1, { size: 10, weight: 900, color: INK });
+    FX.text(ctx, 'karma', kx, ky + 20, { size: 13, align: 'left', color: '#e6d2b0' });
+  }
+  function gossipBubble(ctx, s) {
+    if (!s.gossip) return;
+    const a = Math.min(1, s.gossipT * 2), x = 360, y = 120, w = 560;
+    const ls = lines(ctx, s.gossip, w - 60, 21);
+    const h = 46 + ls.length * 28;
+    ctx.globalAlpha = a;
+    FX.box(ctx, x, y, w, h, 18); FX.ink(ctx, '#fffde7', 3, INK);
+    FX.poly(ctx, [x + 90, y + h - 2, x + 70, y + h + 36, x + 130, y + h - 2]); FX.ink(ctx, '#fffde7', 0); ctx.strokeStyle = INK; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x + 90, y + h); ctx.lineTo(x + 70, y + h + 36); ctx.lineTo(x + 130, y + h); ctx.stroke();
+    FX.text(ctx, 'Psst… did you hear?', x + 30, y + 24, { size: 16, align: 'left', color: '#b5523b', weight: 900 });
+    ls.forEach((l, i) => FX.text(ctx, l, x + 30, y + 52 + i * 28, { size: 21, align: 'left', color: INK, font: SERIF, weight: 400 }));
+    ctx.globalAlpha = 1;
+  }
+
+  // ---------- screens ----------
+  function drawTitle(ctx) {
+    const v = FX.begin(ctx, SW, SH), t = v.t;
+    ctx.fillStyle = '#2b1d14'; ctx.fillRect(v.x, v.y, v.w, v.h);
+    town(ctx, 0, v, t);
+    FX.particles(ctx);
+    ctx.fillStyle = FX.fade(ctx, 0, HORIZON - 40, 0, SH, ['rgba(43,29,20,0)', 'rgba(43,29,20,.92)']); ctx.fillRect(v.x, HORIZON - 40, v.w, v.y + v.h - HORIZON + 40);
+    notebook(ctx, 420, 340);
+    FX.text(ctx, 'Mill Lane Gossip', SW / 2, 500, { size: 78, font: SERIF, weight: 700, color: '#7a2e1d' });
+    FX.text(ctx, 'Everybody knows. Nobody says.', SW / 2, 560, { size: 28, font: SERIF, color: INK, weight: 400 });
+    FX.text(ctx, 'You are Millbrook’s busiest busybody. Resolve three town affairs.', SW / 2, 612, { size: 22, font: SERIF, color: '#5d4037', weight: 400 });
+    FX.text(ctx, 'Press 1, 2 or 3 to choose · Enter to continue · beat each task’s clock', SW / 2, 652, { size: 20, color: '#5d4037', weight: 700 });
+    ctx.globalAlpha = v.calm ? 1 : 0.7 + Math.sin(t * 3) * 0.3;
+    FX.text(ctx, 'Press Enter to open the notebook', SW / 2, 712, { size: 32, font: SERIF, weight: 700, color: '#b5523b' });
+    ctx.globalAlpha = 1;
+  }
+  function drawWin(ctx, s) {
+    const v = FX.begin(ctx, SW, SH), t = v.t;
+    ctx.fillStyle = '#2b1d14'; ctx.fillRect(v.x, v.y, v.w, v.h);
+    town(ctx, s.season, v, t);
+    FX.particles(ctx);
+    if (!v.calm && Math.random() < 0.4) FX.emit({ x: Math.random() * SW, y: -10, vx: (Math.random() - 0.5) * 40, vy: 80, life: 6, size: 5, color: ['#e53935', '#fdd835', '#1e88e5', '#43a047'][Math.floor(Math.random() * 4)], kind: 'chunk', g: 30 });
+    notebook(ctx, 400, 360);
+    FX.text(ctx, 'Millbrook Is Yours', SW / 2, 484, { size: 70, font: SERIF, weight: 700, color: '#7a2e1d' });
+    FX.text(ctx, `Final score ${s.score} · karma ${s.karma >= 0 ? '+' : ''}${s.karma} · ${SIM.statusName(s.karma)}`, SW / 2, 556, { size: 28, font: SERIF, color: INK, weight: 400 });
+    FX.text(ctx, `${s.log.length} decisions noted in the book`, SW / 2, 600, { size: 22, font: SERIF, color: '#5d4037', weight: 400 });
+    FX.text(ctx, 'Press any key for the title screen', SW / 2, 680, { size: 26, font: SERIF, weight: 700, color: '#b5523b' });
+  }
+  function watch(s) {
+    if (look.phase !== s.phase) {
+      if (s.phase === 'intro' && look.phase === 'title') FX.clear();
+      look.phase = s.phase; look.enter = 0;
+    }
+    look.enter = Math.min(1, (look.enter || 0) + FX.view.dt * 3);
+    if (s.score !== look.score) {
+      const d = s.score - look.score;
+      if (d && s.phase !== 'intro') FX.emit({ x: SW - 60, y: 120, vy: -40, life: 1.2, size: 24, color: d > 0 ? '#a5d6a7' : '#ff8a80', kind: 'text', str: `${d > 0 ? '+' : ''}${d}` });
+      look.score = s.score;
     }
   }
 
   function draw(ctx, s) {
-    const tt = s.time || 0;
-    if (s.phase === 'title') return drawTitle(ctx, s, tt);
-    if (s.phase === 'win') return drawEnd(ctx, s, true, tt);
-    drawTown(ctx, s, tt);
-    drawVillagers(ctx, s, tt);
-
-    // season label top-left
-    const pal = SEASONS[s.season % 4];
-    panel(ctx, 14, 14, 190, 46, '#7ec8ff', 'rgba(10,16,28,0.8)');
-    ctx.fillStyle = '#ffd54f'; ctx.font = 'bold 15px monospace'; ctx.textAlign = 'left';
-    ctx.fillText(`${pal.name.toUpperCase()} · PLOT ${s.plot + 1}/3`, 26, 34);
-    ctx.fillStyle = '#90caf9'; ctx.font = '11px monospace';
-    ctx.fillText(`Plot ${s.plot + 1} — ${DATA.plots[s.plot].title}`, 26, 50);
-
-    // karma/status/score top-right
-    panel(ctx, VW - 306, 14, 292, 78, '#ffd54f', 'rgba(14,18,28,0.85)');
-    ctx.fillStyle = '#ffd54f'; ctx.font = 'bold 14px monospace'; ctx.textAlign = 'left';
-    ctx.fillText(`KARMA ${s.karma >= 0 ? '+' : ''}${s.karma}`, VW - 294, 36);
-    ctx.fillStyle = '#90caf9'; ctx.font = '11px monospace';
-    ctx.fillText(`STATUS: ${SIM.statusName(s.karma).toUpperCase()}`, VW - 294, 55);
-    ctx.fillStyle = '#a5d6a7'; ctx.font = 'bold 12px monospace';
-    ctx.fillText(`SCORE ${s.score}`, VW - 294, 74);
-    // karma meter
-    const km = (s.karma + 20) / 40;
-    ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.fillRect(VW - 294, 80, 260, 6);
-    const kg = ctx.createLinearGradient(VW - 294, 0, VW - 34, 0);
-    kg.addColorStop(0, '#ef5350'); kg.addColorStop(0.5, '#ffd54f'); kg.addColorStop(1, '#66bb6a');
-    ctx.fillStyle = kg; ctx.fillRect(VW - 294, 80, 260 * km, 6);
-
-    // story panel — bottom third, notebook style
-    const py = VH * 0.55;
-    const pw = VW - 60, ph = VH - py - 26;
-    // paper card
-    ctx.fillStyle = '#f4ecd8'; ctx.fillRect(34, py, pw, ph);
-    ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 3; ctx.strokeRect(34, py, pw, ph);
-    ctx.strokeStyle = 'rgba(138,106,58,0.4)'; ctx.lineWidth = 1;
-    ctx.strokeRect(40, py + 6, pw - 12, ph - 12);
-    // tape strips
-    ctx.fillStyle = 'rgba(220,200,140,0.7)';
-    ctx.save(); ctx.translate(90, py); ctx.rotate(-0.06); ctx.fillRect(-28, -8, 56, 16); ctx.restore();
-    ctx.save(); ctx.translate(VW - 120, py); ctx.rotate(0.05); ctx.fillRect(-28, -8, 56, 16); ctx.restore();
-
+    if (s.phase === 'title') { look.phase = s.phase; drawTitle(ctx); return; }
+    if (s.phase === 'win') { look.phase = s.phase; drawWin(ctx, s); return; }
+    const v = FX.begin(ctx, SW, SH), t = v.t;
+    watch(s);
+    ctx.fillStyle = '#2b1d14'; ctx.fillRect(v.x, v.y, v.w, v.h);
+    town(ctx, s.season, v, t);
+    ctx.fillStyle = FX.fade(ctx, 0, HORIZON, 0, SH, ['rgba(43,29,20,.2)', 'rgba(43,29,20,.95)']); ctx.fillRect(v.x, HORIZON + 6, v.w, v.y + v.h - HORIZON);
+    FX.particles(ctx);
+    hud(ctx, s);
+    const slide = (1 - look.enter) * 40, ny = 396 + slide, nh = SH - 396 - 20;
+    ctx.globalAlpha = look.enter;
+    notebook(ctx, ny, nh);
+    const L = 150, R = SW - 100;
     if (s.phase === 'intro' || s.phase === 'plotend') {
       const plot = DATA.plots[s.plot];
-      ctx.fillStyle = '#7a3a20'; ctx.font = 'bold 30px monospace'; ctx.textAlign = 'center';
-      ctx.fillText(`PLOT ${plot.id}: ${plot.title.toUpperCase()}`, VW / 2, py + 52);
-      ctx.fillStyle = '#4a3a28'; ctx.font = 'italic 16px monospace';
-      wrap(ctx, plot.intro || plot.passText, VW / 2, py + 104, VW - 200, 24);
-      ctx.fillStyle = s.phase === 'plotend' ? '#2a6a3a' : '#8a4a10';
-      ctx.font = 'bold 16px monospace';
-      const prompt = s.phase === 'intro' ? '— PRESS ENTER TO BEGIN —' : '— NEXT PLOT INCOMING —';
-      ctx.fillText(prompt, VW / 2, VH - 48);
-      return;
-    }
-    if (s.phase === 'choice') {
-      ctx.fillStyle = '#7a3a20'; ctx.font = 'bold 26px monospace'; ctx.textAlign = 'center';
-      ctx.fillText('AFFAIR RESOLVED — FOR NOW', VW / 2, py + 50);
-      ctx.fillStyle = '#4a3a28'; ctx.font = 'italic 15px monospace';
+      FX.text(ctx, `Affair ${plot.id}`, L, ny + 44, { size: 20, align: 'left', color: '#b5523b', weight: 900 });
+      FX.text(ctx, plot.title, L, ny + 84, { size: 40, align: 'left', font: SERIF, weight: 700, color: '#7a2e1d', fit: R - L });
+      para(ctx, s.phase === 'intro' ? plot.intro : plot.passText, L, ny + 140, R - L, 24, INK, 'left', 30);
+      if (s.phase === 'intro') FX.text(ctx, 'Press Enter to begin', SW / 2, ny + nh - 34, { size: 28, font: SERIF, weight: 700, color: '#b5523b' });
+      else {
+        FX.text(ctx, 'Affair closed. The next one is coming…', SW / 2, ny + nh - 34, { size: 26, font: SERIF, weight: 700, color: '#2e7d32' });
+        ctx.save(); ctx.translate(R - 70, ny + 70); ctx.rotate(-0.25);
+        FX.box(ctx, -80, -30, 160, 60, 8); ctx.strokeStyle = 'rgba(46,125,50,.8)'; ctx.lineWidth = 5; ctx.stroke();
+        FX.text(ctx, 'RESOLVED', 0, 1, { size: 28, weight: 900, color: 'rgba(46,125,50,.85)' });
+        ctx.restore();
+      }
+    } else if (s.phase === 'choice') {
       const last = s.log[s.log.length - 1];
-      if (last) wrap(ctx, `"${last.choice}" — karma ${last.karma >= 0 ? '+' : ''}${last.karma}, score +${last.score}`, VW / 2, py + 96, VW - 240, 22);
-      ctx.fillStyle = '#8a4a10'; ctx.font = 'bold 15px monospace';
-      ctx.fillText('— PRESS ENTER FOR NEXT TASK —', VW / 2, VH - 48);
-      return;
+      FX.text(ctx, 'Decision noted', L, ny + 60, { size: 36, align: 'left', font: SERIF, weight: 700, color: '#7a2e1d' });
+      if (last) {
+        para(ctx, `“${last.choice}”`, L, ny + 116, R - L, 26, INK, 'left', 32);
+        FX.text(ctx, `karma ${last.karma >= 0 ? '+' : ''}${last.karma}   ·   score ${last.score >= 0 ? '+' : ''}${last.score}`, L, ny + 200, { size: 22, align: 'left', color: last.karma >= 0 ? '#2e7d32' : '#c62828', weight: 800 });
+      }
+      FX.text(ctx, 'Press Enter for the next task', SW / 2, ny + nh - 34, { size: 28, font: SERIF, weight: 700, color: '#b5523b' });
+    } else {
+      const task = SIM.currentTask(s);
+      if (task) {
+        FX.text(ctx, task.title, L, ny + 50, { size: 34, align: 'left', font: SERIF, weight: 700, color: '#7a2e1d', fit: R - L - 140 });
+        para(ctx, task.text, L, ny + 96, R - L - 150, 21, INK, 'left', 28);
+        watchFace(ctx, R - 50, ny + 78, Math.max(0, s.timer / task.timer), s.timer, t);
+        const n = task.choices.length, gap = 18, cw = (R - L + 40 - gap * (n - 1)) / n;
+        task.choices.forEach((c, i) => card(ctx, L - 40 + i * (cw + gap), ny + 196, cw, 136, i, c.label, false));
+      }
     }
-    // task phase
-    const t = SIM.currentTask(s);
-    if (!t) return;
-    ctx.fillStyle = '#7a3a20'; ctx.font = 'bold 24px monospace'; ctx.textAlign = 'center';
-    ctx.fillText(t.title.toUpperCase(), VW / 2, py + 46);
-    ctx.fillStyle = '#4a3a28'; ctx.font = '14px monospace';
-    wrap(ctx, t.text, VW / 2, py + 82, VW - 180, 21);
-    // timer — pocket-watch style bar
-    const frac = Math.max(0, s.timer / t.timer);
-    ctx.fillStyle = '#2a2018'; ctx.fillRect(VW / 2 - 170, py + 132, 340, 14);
-    ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 1.5; ctx.strokeRect(VW / 2 - 170.5, py + 131.5, 341, 15);
-    const tg = ctx.createLinearGradient(VW / 2 - 170, 0, VW / 2 + 170, 0);
-    tg.addColorStop(0, frac > 0.4 ? '#66bb6a' : '#ef5350'); tg.addColorStop(1, frac > 0.4 ? '#43a047' : '#c62828');
-    ctx.fillStyle = tg; ctx.fillRect(VW / 2 - 168, py + 134, 336 * frac, 10);
-    ctx.fillStyle = '#7a3a20'; ctx.font = 'bold 12px monospace'; ctx.textAlign = 'center';
-    ctx.fillText(`time left: ${Math.ceil(s.timer)}s`, VW / 2, py + 162);
-    // choice cards — pinned notes
-    const cw = (VW - 140) / t.choices.length;
-    t.choices.forEach((c, i) => {
-      const cx = 70 + cw * i + cw / 2;
-      const ch2 = VH - py - 178 - 48;
-      const cy = py + 184;
-      // note card
-      ctx.fillStyle = i % 2 ? '#fdf6e0' : '#f8ecd0';
-      ctx.fillRect(cx - cw / 2 + 10, cy, cw - 20, ch2);
-      ctx.strokeStyle = '#a8885a'; ctx.lineWidth = 1.5;
-      ctx.strokeRect(cx - cw / 2 + 10.5, cy + 0.5, cw - 21, ch2 - 1);
-      // pin
-      ctx.fillStyle = i === 0 ? '#c05040' : i === 1 ? '#4060c0' : '#50a060';
-      ctx.beginPath(); ctx.arc(cx, cy + 4, 5, 0, 7); ctx.fill();
-      ctx.fillStyle = 'rgba(255,255,255,0.4)'; ctx.beginPath(); ctx.arc(cx - 1.5, cy + 2.5, 1.5, 0, 7); ctx.fill();
-      ctx.fillStyle = '#7a3a20'; ctx.font = 'bold 14px monospace'; ctx.textAlign = 'center';
-      ctx.fillText(`[${i + 1}]`, cx, cy + 26);
-      ctx.fillStyle = '#4a3a28'; ctx.font = '12px monospace';
-      wrap(ctx, c.label, cx, cy + 48, cw - 30, 18);
-      // karma hint
-      ctx.fillStyle = c.karma >= 0 ? '#3a7a3a' : '#a03a2a'; ctx.font = 'bold 11px monospace';
-      ctx.fillText(`karma ${c.karma >= 0 ? '+' : ''}${c.karma}`, cx, cy + ch2 - 14);
-    });
-    // gossip ticker — speech bubble
-    if (s.gossip) {
-      ctx.fillStyle = '#fff8e0';
-      ctx.beginPath();
-      ctx.moveTo(50, py - 40);
-      ctx.lineTo(VW - 50, py - 40); ctx.lineTo(VW - 70, py - 12); ctx.lineTo(VW - 90, py - 40);
-      ctx.closePath(); ctx.fill();
-      ctx.strokeStyle = '#8a6a3a'; ctx.lineWidth = 1.5; ctx.stroke();
-      ctx.fillStyle = '#5a4020'; ctx.font = 'italic bold 13px monospace'; ctx.textAlign = 'center';
-      wrap(ctx, `GOSSIP: ${s.gossip}`, VW / 2, py - 22, VW - 160, 17);
+    ctx.globalAlpha = 1;
+    gossipBubble(ctx, s);
+    if (s.msgT > 0 && s.phase !== 'plotend') {
+      ctx.globalAlpha = Math.min(1, s.msgT * 2);
+      FX.box(ctx, SW / 2 - 330, HORIZON - 4, 660, 36, 18); FX.ink(ctx, 'rgba(43,29,20,.9)', 2, 'rgba(255,240,200,.5)');
+      FX.text(ctx, s.msg, SW / 2, HORIZON + 14, { size: 18, color: '#fff8e1', weight: 800, fit: 620 });
+      ctx.globalAlpha = 1;
     }
-    // toast
-    if (s.msgT > 0) {
-      ctx.fillStyle = '#fff'; ctx.font = 'bold 14px monospace'; ctx.textAlign = 'center';
-      ctx.shadowColor = '#000'; ctx.shadowBlur = 5;
-      ctx.fillText(s.msg, VW / 2, 66); ctx.shadowBlur = 0;
-    }
+    FX.vignette(ctx, 0.35);
   }
-
-  function wrap(ctx, text, cx, y, maxW, lh) {
-    const words = text.split(' '); let line = '', yy = y;
-    for (const w of words) {
-      const test = line ? line + ' ' + w : w;
-      if (ctx.measureText(test).width > maxW && line) { ctx.fillText(line, cx, yy); line = w; yy += lh; }
-      else line = test;
-    }
-    if (line) ctx.fillText(line, cx, yy);
-  }
-
-  function drawTitle(ctx, s, tt) {
-    drawTown(ctx, s, tt);
-    ctx.fillStyle = 'rgba(10,14,20,0.7)'; ctx.fillRect(0, 0, VW, VH);
-    ctx.textAlign = 'center';
-    // gossip bubbles decoration
-    ctx.fillStyle = 'rgba(255,248,224,0.9)';
-    ctx.beginPath(); ctx.ellipse(VW / 2 - 200, VH / 2 - 130, 46, 30, -0.1, 0, 7); ctx.fill();
-    ctx.beginPath(); ctx.moveTo(VW / 2 - 220, VH / 2 - 108); ctx.lineTo(VW / 2 - 200, VH / 2 - 92); ctx.lineTo(VW / 2 - 180, VH / 2 - 106); ctx.closePath(); ctx.fill();
-    ctx.beginPath(); ctx.ellipse(VW / 2 + 200, VH / 2 - 100, 38, 26, 0.12, 0, 7); ctx.fill();
-    ctx.beginPath(); ctx.moveTo(VW / 2 + 182, VH / 2 - 80); ctx.lineTo(VW / 2 + 200, VH / 2 - 66); ctx.lineTo(VW / 2 + 218, VH / 2 - 78); ctx.closePath(); ctx.fill();
-    ctx.fillStyle = '#ffd54f'; ctx.font = 'bold 54px monospace';
-    ctx.fillText('MILL LANE GOSSIP', VW / 2, VH / 2 - 60);
-    ctx.fillStyle = '#90caf9'; ctx.font = 'bold 21px monospace';
-    ctx.fillText('Three small-town scandals', VW / 2, VH / 2 - 28);
-    ctx.fillStyle = '#ccc'; ctx.font = '14px monospace';
-    ctx.fillText('Everybody knows. Nobody says.', VW / 2, VH / 2 + 4);
-    ctx.fillStyle = '#9ab'; ctx.font = '13px monospace';
-    ctx.fillText('you are Millbrook\u2019s busiest busybody — resolve 3 town affairs', VW / 2, VH / 2 + 30);
-    ctx.fillText('1/2/3 choose · ENTER advance · beat each task timer', VW / 2, VH / 2 + 54);
-    const pulse = 0.6 + Math.sin(tt * 3) * 0.4;
-    ctx.fillStyle = `rgba(255,213,79,${pulse})`; ctx.font = 'bold 19px monospace';
-    ctx.fillText('— PRESS ENTER —', VW / 2, VH / 2 + 112);
-  }
-
-  function drawEnd(ctx, s, win, tt) {
-    drawTown(ctx, s, tt);
-    ctx.fillStyle = 'rgba(8,10,16,0.8)'; ctx.fillRect(0, 0, VW, VH);
-    ctx.textAlign = 'center';
-    ctx.fillStyle = win ? '#ffd54f' : '#ef5350'; ctx.font = 'bold 48px monospace';
-    ctx.fillText(win ? 'MILLBROOK IS YOURS' : 'THE AFFAIRS FADE', VW / 2, VH / 2 - 40);
-    ctx.fillStyle = '#fff'; ctx.font = '19px monospace';
-    ctx.fillText(`FINAL SCORE ${s.score} · KARMA ${s.karma >= 0 ? '+' : ''}${s.karma}`, VW / 2, VH / 2);
-    ctx.fillStyle = '#9ab'; ctx.font = '14px monospace';
-    ctx.fillText(`${s.log.length} decisions logged`, VW / 2, VH / 2 + 30);
-    const pulse = 0.6 + Math.sin(tt * 3) * 0.4;
-    ctx.fillStyle = `rgba(255,213,79,${pulse})`; ctx.font = 'bold 16px monospace';
-    ctx.fillText('— ENTER FOR TITLE —', VW / 2, VH / 2 + 80);
-  }
-
   return { draw, VW, VH };
 })();
-if (typeof module !== 'undefined') module.exports = RENDER;
