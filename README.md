@@ -8,6 +8,9 @@ Follow gossip, pick your side and steer three small-town scandals through branch
 
 **Play it:** https://mill-lane-gossip.vercel.app
 
+
+![mill-lane-gossip Architecture](docs/architecture.svg)
+
 ## Features
 
 - Three town "affairs" (plots), each a chain of four branching tasks:
